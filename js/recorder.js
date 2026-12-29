@@ -34,6 +34,14 @@ class AsciiConverter {
         return '';
     }
 
+    // EBML değişken uzunluklu tamsayı: ilk bayttaki baştaki sıfırlar toplam genişliği verir.
+    readVint(bytes, offset) {
+        const width = Math.clz32(bytes[offset]) - 23;
+        let value = bytes[offset] & (0xFF >> width);
+        for (let i = 1; i < width; i++) value = value * 256 + bytes[offset + i];
+        return { width, value };
+    }
+
     async fixWebmDuration(blob, durationMs) {
         if (!blob || !blob.type.includes('webm') || durationMs <= 0) {
             return blob;
@@ -60,22 +68,36 @@ class AsciiConverter {
             }
 
             if (infoOffset !== -1) {
+                const sizeOffset = infoOffset + infoTag.length;
+                const infoSize = this.readVint(uint8, sizeOffset);
+                const infoStart = sizeOffset + infoSize.width;
+                const infoEnd = infoStart + infoSize.value;
 
-                const durationTag = [0x44, 0x89];
-                const infoSearchLimit = Math.min(infoOffset + 500, uint8.length - 8);
-
-                for (let i = infoOffset + 4; i < infoSearchLimit; i++) {
-                    if (uint8[i] === durationTag[0] && uint8[i+1] === durationTag[1]) {
-                        const len = uint8[i+2];
-                        if (len === 4) {
-                            view.setFloat32(i + 3, durationMs, false);
-                            return new Blob([buffer], { type: blob.type });
-                        } else if (len === 8) {
-                            view.setFloat64(i + 3, durationMs, false);
-                            return new Blob([buffer], { type: blob.type });
-                        }
+                for (let i = infoStart; i < infoEnd;) {
+                    const id = this.readVint(uint8, i);
+                    const size = this.readVint(uint8, i + id.width);
+                    const dataOffset = i + id.width + size.width;
+                    if (uint8[i] === 0x44 && uint8[i+1] === 0x89) {
+                        if (size.value === 4) view.setFloat32(dataOffset, durationMs, false);
+                        else view.setFloat64(dataOffset, durationMs, false);
+                        return new Blob([buffer], { type: blob.type });
                     }
+                    i = dataOffset + size.value;
                 }
+
+                // Chrome, Duration alanını hiç yazmaz; Info bloğunun sonuna eklenir.
+                const duration = new Uint8Array([0x44, 0x89, 0x88, 0, 0, 0, 0, 0, 0, 0, 0]);
+                new DataView(duration.buffer).setFloat64(3, durationMs, false);
+                const newInfoSize = new Uint8Array([0x01, 0, 0, 0, 0, 0, 0, 0]);
+                new DataView(newInfoSize.buffer).setUint32(4, infoSize.value + duration.length, false);
+
+                return new Blob([
+                    uint8.subarray(0, sizeOffset),
+                    newInfoSize,
+                    uint8.subarray(infoStart, infoEnd),
+                    duration,
+                    uint8.subarray(infoEnd)
+                ], { type: blob.type });
             }
         } catch (e) {
             console.warn('WebM EBML duration patch uygulanamadı:', e);
